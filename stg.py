@@ -119,6 +119,14 @@ class STGFlag:
     skip_layers: List[int] = None
 
 
+def _unwrap_attention_tensor(v):
+    # ComfyUI wraps q/k/v in AttentionTensorContainer before calling attention.
+    # The skip path returns v as the attention output, so it must be a plain tensor.
+    if isinstance(v, comfy.ldm.modules.attention.AttentionTensorContainer):
+        return v.take()
+    return v
+
+
 # context manager that replaces the attention function in a transformer block
 class PatchAttention(contextlib.AbstractContextManager):
     def __init__(self, attn_idx: Optional[Union[int, List[int]]] = None):
@@ -153,6 +161,7 @@ class PatchAttention(contextlib.AbstractContextManager):
         self.original_attention_masked = None
 
     def _stg_call(self, original, q, k, v, heads, args, kwargs):
+        v_tensor = _unwrap_attention_tensor(v)
         # comfy's guide-mask self-attention (_attention_with_guide_mask in
         # comfy/ldm/lightricks/model.py) splits one self-attention into several
         # optimized_attention calls over contiguous *query slices*, each against
@@ -163,7 +172,7 @@ class PatchAttention(contextlib.AbstractContextManager):
         # self-attention would consume several indices, shifting audio_attn_idx).
         # We collapse the split into a single logical attention and, when
         # skipping, return the matching slice of v.
-        guide_split = kwargs.get("low_precision_attention") is False and q.shape[1] < v.shape[1]
+        guide_split = kwargs.get("low_precision_attention") is False and q.shape[1] < v_tensor.shape[1]
         continuation = guide_split and self._guide_offset > 0
 
         if not continuation:
@@ -171,16 +180,16 @@ class PatchAttention(contextlib.AbstractContextManager):
         skip = self.current_idx in self.attn_idx
 
         if not guide_split:
-            return v if skip else original(q, k, v, heads, *args, **kwargs)
+            return v_tensor if skip else original(q, k, v, heads, *args, **kwargs)
 
         off = self._guide_offset
         q_len = q.shape[1]
         if skip:
-            out = v[:, off:off + q_len]
+            out = v_tensor[:, off:off + q_len]
         else:
             out = original(q, k, v, heads, *args, **kwargs)
         off += q_len
-        self._guide_offset = 0 if off >= v.shape[1] else off
+        self._guide_offset = 0 if off >= v_tensor.shape[1] else off
         return out
 
     def stg_attention(self, q, k, v, heads, *args, **kwargs):
